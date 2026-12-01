@@ -1,0 +1,1319 @@
+# TIL - 2026.12.01
+
+학습 주제 : 로봇 소프트웨어 스택과 실시간성,ROS2 구성도 그리기
+---
+
+## 오늘의 학습 목표
+
+- 로봇 소프트웨어의 세 계층(인지,판단,제어)이 각각 어떤 역할을 하는지 설명할 수 있다.
+- 주기,지연,지터가 무엇인지 구분하고 계층마다 실행 주기가 다른 이유를 설명할 수 있다.
+- 로봇이 하는 작업을 "늦으면 어떻게 되는가"에 따라 Hard/Firm/Soft 실시간으로 분류할 수 있다.
+- ROS2에서 거북이 시뮬레이터를 실행해 구성도를 그리고 데이터가 1초에 몇번 전달 되는지 측정 할 수 있다.
+- 웹 시뮬레이터에서 로봇 구성도를 만들고 각 작업을 어디에서 처리할지 정한 이유를 설명할 수 있다.
+
+1. 로봇 소프트웨어의 세 계층
+
+로봇 소프트웨어는 크게 인지(Perception), 판단(Decision), 제어(Control)의 세 계층으로 구성된다.
+
+| 계층 | 역할 | 예시 |
+|---|---|---|
+| 인지(Perception) | 센서 데이터를 활용한 환경 인식 및 상태 추정 | 객체 인식, 장애물 감지, 위치 추정 |
+| 판단(Decision) | 인지한 정보를 바탕으로 동작 결정 | 경로 계획, 장애물 회피 |
+| 제어(Control) | 결정된 동작에 따라 구동 장치 제어 | 모터 구동, 바퀴 속도 조절 |
+
+1.1. 폐루프(Closed Loop)
+
+```mermaid
+flowchart LR
+    A["인지<br/>상태 추정"] --> B["판단<br/>동작 결정"]
+    B --> C["제어<br/>모터 구동"]
+    C --> D["환경 및 로봇 상태 변화"]
+    D -->|센서 피드백| A
+```
+
+로봇이 움직이면 로봇과 주변 환경의 상태가 변화한다. 센서는 변화된 상태를 다시 측정하고, 로봇은 새로운 정보를 기반으로 판단과 제어를 반복한다.
+
+이처럼 동작의 결과를 다시 입력으로 활용하여 오차를 보정하는 구조를 폐루프라고 한다.
+
+```math
+e(t) = r(t) - y(t)
+```
+
+- e(t): 오차
+- r(t): 목표값
+- y(t): 실제 측정값
+
+예를 들어 목표 속도가 0.5m/s이고 실제 속도가 0.4m/s라면 0.1m/s의 오차가 발생하며, 제어기는 이를 줄이기 위해 모터 출력을 조절한다.
+
+## 3. 멀티레이트(Multi-rate)
+
+멀티레이트란 센서, 제어기, 액추에이터 등 각 구성 요소가 서로 다른 샘플링 및 실행 주기로 동작하도록 설계하는 제어 및 신호 처리 방식이다.
+
+### 3.1. 계층별 실행 주기
+
+| 계층 | 일반적인 실행 빈도 | 결정 요인 |
+|---|---:|---|
+| 제어 | 100Hz ~ 10kHz | 모터와 기구의 응답 속도 |
+| 인지 | 10 ~ 60Hz | 센서의 출력 주기 |
+| 지역 판단 | 5 ~ 20Hz | 주변 환경이 변화하는 속도 |
+| 전역 판단 | 0.1 ~ 1Hz | 목표와 지도가 변화하는 빈도 |
+
+지역 판단은 가까운 장애물을 회피하거나 짧은 이동 경로를 결정하는 역할을 하며, 전역 판단은 출발지부터 목적지까지의 전체적인 경로를 결정한다.
+
+위 실행 빈도는 일반적인 예시이며 실제 로봇의 요구사항에 따라 달라진다.
+
+### 3.2. 주파수와 주기의 관계
+
+Hz(Hertz)는 1초 동안 작업이 반복되는 횟수를 의미한다.
+
+```math
+f = \frac{1}{T}
+```
+
+```math
+T = \frac{1}{f}
+```
+
+| 주파수 | 실행 주기 |
+|---:|---:|
+| 0.1Hz | 10초 |
+| 1Hz | 1초 |
+| 10Hz | 100ms |
+| 20Hz | 50ms |
+| 30Hz | 약 33.33ms |
+| 100Hz | 10ms |
+| 1kHz | 1ms |
+| 10kHz | 0.1ms |
+
+### 3.3. 빠른 루프는 느린 루프를 기다리지 않는다
+
+제어 계층은 인지 계층이 새로운 데이터를 전달할 때까지 실행을 멈추지 않는다.
+
+예를 들어 인지가 10Hz, 제어가 100Hz로 동작한다면 제어 계층은 가장 최근에 전달받은 유효한 데이터를 활용하면서 자신의 실행 주기를 유지한다.
+
+```text
+인지 : A ------------------- B ------------------- C
+
+제어 : A A A A A A A A A A B B B B B B B B B B C
+```
+
+단, 데이터가 지나치게 오래되거나 통신이 끊어진 경우에는 안전한 상태로 전환하도록 설계해야 한다.
+
+## 4. 주기, 지연, 지터
+
+| 개념 | 영문 | 설명 |
+|---|---|---|
+| 주기 | Period | 동일한 작업을 반복하는 시간 간격 |
+| 지연 | Latency | 입력에서 출력까지 걸리는 시간 |
+| 지터 | Jitter | 주기 또는 지연 시간이 일정하지 않고 변화하는 정도 |
+
+### 4.1. 주기
+
+모터 제어 프로그램이 1ms마다 반복된다면 초당 1,000번 실행되므로 1,000Hz의 실행 빈도를 가진다.
+
+### 4.2. 지연
+
+카메라가 장애물을 촬영한 시점부터 객체 인식, 정지 판단, 모터 정지까지 걸리는 전체 시간이 지연에 해당한다.
+
+### 4.3. 지터
+
+목표 실행 주기가 10ms이지만 실제 실행 간격이 다음과 같다고 가정한다.
+
+```text
+10ms, 12ms, 9ms, 11ms, 14ms
+```
+
+최댓값과 최솟값의 차이로 주기 변동 범위를 계산할 수 있다.
+
+```math
+J_{pp} = T_{max} - T_{min}
+```
+
+```text
+14ms - 9ms = 5ms
+```
+
+지연과 지터는 서로 다른 개념이다. 항상 정확히 2초 늦는 시스템은 지연은 크지만 지연 시간의 변동은 없으므로 지터는 0이다.
+
+## 5. 멀티태스킹, 멀티스레딩, 멀티프로세싱
+
+로봇은 센서 데이터 수집, 객체 인식, 경로 계획, 모터 제어 등 다양한 작업을 함께 수행해야 한다.
+
+### 5.1. 멀티태스킹(Multitasking)
+
+여러 작업을 번갈아 실행하거나 여러 CPU 코어에 배치하여 동시에 진행하는 방식이다.
+
+Ubuntu에서 ROS 2, 터미널, 웹 브라우저, VS Code 등을 함께 실행하는 것이 대표적인 예이다.
+
+### 5.2. 멀티스레딩(Multithreading)
+
+하나의 프로세스 내부에서 여러 스레드가 작업을 분담하는 방식이다.
+
+```text
+Robot Process
+    ├── Thread 1 : Sensor Data
+    ├── Thread 2 : Object Detection
+    ├── Thread 3 : Path Planning
+    └── Thread 4 : Logging
+```
+
+스레드는 동일한 프로세스의 메모리를 공유하므로 데이터 교환이 비교적 효율적이다.
+
+다만 여러 스레드가 동일한 데이터를 동시에 수정하면 경쟁 상태(Race Condition)가 발생할 수 있으므로 동기화가 필요하다.
+
+### 5.3. 멀티프로세싱(Multiprocessing)
+
+여러 독립적인 프로세스를 사용하여 작업을 처리하는 방식이다.
+
+```text
+Process 1 : Camera
+Process 2 : Object Detection
+Process 3 : Path Planning
+Process 4 : Robot Control
+```
+
+각 프로세스는 독립적인 주소 공간을 사용하며, 프로세스 간 통신을 통해 데이터를 주고받는다.
+
+ROS 2에서는 여러 노드를 독립적인 프로세스로 실행하거나 하나의 프로세스 안에 여러 노드를 구성할 수 있다.
+
+### 5.4. 개념 비교
+
+| 구분 | 멀티태스킹 | 멀티스레딩 | 멀티프로세싱 |
+|---|---|---|---|
+| 실행 단위 | 작업 | 스레드 | 프로세스 |
+| 메모리 | 실행 구조에 따라 다름 | 공유 | 독립된 주소 공간 |
+| 장점 | 여러 작업의 동시 진행 | 효율적인 데이터 공유 | 작업 분리 및 장애 격리 |
+| 주의점 | 자원 경쟁 | 경쟁 상태 | 프로세스 간 통신 비용 |
+
+여러 작업을 동시에 처리한다고 해서 실시간성이 자동으로 보장되는 것은 아니다.
+
+## 6. 실시간 시스템(Real-time System)
+
+실시간이란 단순히 연산 속도가 빠르다는 의미가 아니라 정해진 시간 안에 작업을 완료하는 것을 의미한다.
+
+작업을 완료해야 하는 시간 한계를 데드라인(Deadline)이라고 한다.
+
+### 6.1. 실시간 시스템의 분류
+
+| 분류 | 데드라인을 초과했을 때 | 일상생활의 예시 | 로봇의 예시 |
+|---|---|---|---|
+| Hard | 허용할 수 없는 시스템 실패 발생 | 자동차 에어백 | 안전 관련 모터 제어, 비상 정지 |
+| Firm | 늦게 도착한 결과는 가치가 없어 폐기 | 화상회의 화면 | 오래된 카메라 프레임의 객체 인식 |
+| Soft | 결과를 사용할 수 있지만 품질 저하 | 배송 지연 | 지도 갱신, 로그 업로드 |
+
+### 6.2. 실시간 시스템 분류 기준
+
+```mermaid
+flowchart TD
+    A["데드라인 초과"] --> B{"허용할 수 없는<br/>실패가 발생하는가?"}
+    B -->|Yes| C["Hard"]
+    B -->|No| D{"늦게 나온 결과를<br/>사용할 수 있는가?"}
+    D -->|No| E["Firm"]
+    D -->|Yes| F["Soft"]
+```
+
+### 6.3. 로봇 작업별 분류 예시
+
+| 작업 | 분류 예시 | 이유 |
+|---|---|---|
+| 드론 자세 안정화 | Hard | 제어 실패 시 추락 위험 |
+| 로봇 팔의 안전 관련 토크 제어 | Hard | 충돌 및 장비 손상 위험 |
+| 비상 정지 | Hard | 정해진 시간 안에 안전 동작 필요 |
+| 카메라 영상 객체 인식 | Firm | 오래된 결과의 가치 감소 |
+| 로봇 지도 갱신 | Soft | 일정 수준의 지연 허용 |
+| 주행 기록 업로드 | Soft | 늦게 전송해도 활용 가능 |
+
+실시간 등급은 작업의 종류뿐만 아니라 해당 시스템에서 데드라인을 초과했을 때 발생하는 결과에 따라 달라진다.
+
+## 7. 운영체제와 지터
+
+Ubuntu와 Windows 같은 범용 운영체제는 여러 프로그램을 관리하고 CPU 자원을 분배한다.
+
+이러한 과정에서 프로그램이 실행되는 시간이 달라질 수 있으며, 지터가 발생할 수 있다.
+
+### 주요 발생 원인
+
+- CPU 스케줄링
+- 프로세스 및 스레드 간 자원 경쟁
+- 인터럽트 처리
+- 메모리 및 디스크 접근
+- 네트워크 지연 변동
+- CPU 사용량 증가
+
+### 관련 심화 개념
+
+| 개념 | 설명 |
+|---|---|
+| MCU | 센서 및 모터 등 하드웨어를 제어하는 마이크로컨트롤러 |
+| RTOS | 시간 요구사항을 충족하도록 설계된 실시간 운영체제 |
+| PREEMPT_RT | Linux의 실시간 응답 특성을 개선하는 기술 |
+| WCET | 최악의 실행 시간(Worst-Case Execution Time) |
+
+Hard Real-time 시스템에서는 평균 실행 시간뿐만 아니라 최악의 상황에서도 데드라인을 충족할 수 있는지 확인해야 한다.
+
+## 8. Python을 활용한 지터 측정
+
+Python을 활용하여 목표 실행 주기와 실제 실행 주기의 차이를 측정하는 방법을 학습했다.
+
+### jitter.py
+
+```python
+import time
+
+PERIOD = 0.010
+gaps = []
+
+prev = time.perf_counter()
+
+for _ in range(500):
+    time.sleep(PERIOD)
+
+    now = time.perf_counter()
+    gaps.append((now - prev) * 1000)
+
+    prev = now
+
+print(f"목표: {PERIOD * 1000:.1f} ms")
+print(f"최소: {min(gaps):.2f} ms")
+print(f"평균: {sum(gaps) / len(gaps):.2f} ms")
+print(f"최대: {max(gaps):.2f} ms")
+print(f"지터: {max(gaps) - min(gaps):.2f} ms")
+```
+
+실행 명령어:
+
+```bash
+python3 ~/jitter.py
+```
+
+강의 자료의 측정 예시:
+
+```text
+목표: 10.0 ms
+최소: 10.04 ms
+평균: 10.12 ms
+최대: 10.27 ms
+지터: 0.23 ms
+```
+
+`time.sleep()`을 이용하여 목표 실행 간격을 설정하더라도 운영체제의 스케줄링과 코드 실행 시간에 의해 실제 실행 간격은 달라질 수 있다.
+
+## 9. ROS 2 기초
+
+ROS 2는 로봇 소프트웨어를 개발하기 위한 미들웨어, 라이브러리 및 개발 도구의 집합이다.
+
+로봇을 구성하는 여러 프로그램이 데이터를 교환하고 독립적으로 동작할 수 있도록 지원한다.
+
+### 9.1. 주요 구성 요소
+
+| 개념 | 설명 |
+|---|---|
+| Node | 특정 기능을 수행하는 ROS 2의 실행 단위 |
+| Topic | 노드 사이에서 데이터를 전달하는 통신 채널 |
+| Message | 토픽을 통해 전달되는 데이터 |
+| Publisher | 메시지를 발행하는 주체 |
+| Subscriber | 메시지를 구독하는 주체 |
+| Service | 요청과 응답을 기반으로 기능을 호출하는 통신 방식 |
+| Package | ROS 2 프로그램과 관련 파일을 관리하는 단위 |
+| Timer | 정해진 간격으로 콜백을 실행하도록 요청하는 기능 |
+| rqt_graph | 노드와 토픽의 연결을 시각화하는 도구 |
+
+### 9.2. ROS 2 통신 구조
+
+```mermaid
+flowchart LR
+    A["Publisher Node"] -->|Publish| B["Topic"]
+    B -->|Subscribe| C["Subscriber Node"]
+```
+
+Publisher와 Subscriber를 활용하면 여러 로봇 프로그램의 기능을 분리하고 연결할 수 있다.
+
+## 10. ROS 2 turtlesim 실습
+
+### 10.1. 개발 환경
+
+| 항목 | 환경 |
+|---|---|
+| Operating System | Ubuntu 24.04 LTS |
+| ROS Distribution | ROS 2 Jazzy |
+| Programming Language | Python |
+| Simulator | turtlesim |
+| Visualization | rqt_graph |
+
+### 10.2. ROS 2 환경 설정
+
+```bash
+source /opt/ros/jazzy/setup.bash
+
+export ROS_DOMAIN_ID=1
+
+printenv ROS_DISTRO
+```
+
+ROS_DOMAIN_ID는 같은 네트워크에서 여러 ROS 2 시스템이 서로의 메시지에 영향을 주지 않도록 통신 영역을 분리하는 데 사용한다.
+
+서로 통신해야 하는 노드들은 동일한 ROS_DOMAIN_ID를 사용해야 한다.
+
+### 10.3. Publisher와 Subscriber 확인
+
+```bash
+# 터미널 1
+ros2 run demo_nodes_py talker
+
+# 터미널 2
+ros2 run demo_nodes_py listener
+```
+
+### 10.4. turtlesim 실행
+
+```bash
+# 터미널 1
+ros2 run turtlesim turtlesim_node
+
+# 터미널 2
+ros2 run turtlesim turtle_teleop_key
+```
+
+### 10.5. turtlesim 구성도
+
+```mermaid
+flowchart TD
+    A["/teleop_turtle"] -->|Publish| B["/turtle1/cmd_vel"]
+    B -->|Subscribe| C["/turtlesim"]
+    C -->|Publish| D["/turtle1/pose"]
+```
+
+| 이름 | 유형 | 역할 |
+|---|---|---|
+| /teleop_turtle | Node | 키보드 입력을 속도 명령으로 변환 |
+| /turtlesim | Node | 거북이 움직임 및 상태 계산 |
+| /turtle1/cmd_vel | Topic | 속도 명령 전달 |
+| /turtle1/pose | Topic | 위치 및 방향 정보 전달 |
+
+### 10.6. 노드와 토픽 확인
+
+```bash
+ros2 node list
+
+ros2 topic list
+
+ros2 topic info /turtle1/cmd_vel
+
+rqt_graph
+```
+
+### 10.7. 토픽 데이터 및 발행 주기 측정
+
+```bash
+ros2 topic echo /turtle1/pose
+
+ros2 topic hz /turtle1/pose
+
+ros2 topic echo /turtle1/cmd_vel
+
+ros2 topic hz /turtle1/cmd_vel
+```
+
+강의 자료를 기준으로 위치 토픽인 `/turtle1/pose`는 약 62Hz로 지속적으로 발행되며, 기본 키보드 조종 노드의 속도 명령은 키보드 입력이 있을 때 발행된다.
+
+## 11. 선속도와 각속도를 활용한 로봇 제어
+
+```bash
+ros2 topic pub --rate 1 /turtle1/cmd_vel \
+geometry_msgs/msg/Twist \
+"{linear: {x: 1.0}, angular: {z: 1.0}}"
+```
+
+| 항목 | 의미 |
+|---|---|
+| linear.x | 전방 이동 속도 |
+| angular.z | Z축을 기준으로 회전하는 속도 |
+| --rate | 메시지를 초당 발행하는 횟수 |
+| Twist | 선속도와 각속도를 전달하는 메시지 타입 |
+
+| linear.x | angular.z | 예상 움직임 |
+|---:|---:|---|
+| 1.0 | 0.0 | 직진 |
+| 0.0 | 1.0 | 제자리 반시계 방향 회전 |
+| 0.0 | -1.0 | 제자리 시계 방향 회전 |
+| 1.0 | 1.0 | 반시계 방향 원형 이동 |
+| 1.0 | -1.0 | 시계 방향 원형 이동 |
+
+일정한 선속도와 각속도로 이동할 경우 회전 반경은 다음 공식으로 계산할 수 있다.
+
+```math
+R = \frac{|v|}{|\omega|}
+```
+
+### 명령 타임아웃(Command Timeout)
+
+turtlesim은 약 1초 동안 새로운 속도 명령을 받지 못하면 정지한다.
+
+실제 로봇에서도 통신이 끊기거나 제어 프로그램에 문제가 발생했을 때 로봇이 계속 움직이는 것을 방지하기 위한 안전 기능이 중요하다.
+
+## 12. 로봇 구성도와 연산 분담
+
+```mermaid
+flowchart LR
+    A["Sensor"] --> B["Computer"]
+    B --> C["Actuator"]
+    C -->|Feedback| A
+```
+
+| 연산 계층 | 주요 역할 |
+|---|---|
+| Embedded | 모터 제어, 안전 관련 제어 |
+| Edge AI | 객체 인식, 위치 추정, 지역 경로 계획 |
+| Cloud | AI 모델 학습, 데이터 분석, 로그 관리 |
+
+연산 위치를 결정할 때는 작업의 데드라인, 데이터 전송량, 네트워크 상태, 전력 소비, 안전성을 고려해야 한다.
+
+---
+
+## 13. 추가 프로젝트 01 - 군집 로봇 편대 제어 시스템
+
+> Project: Turtle Swarm Formation Control
+
+오늘 강의에서 배운 ROS 2의 노드, 토픽, Publisher, Subscriber 개념을 활용하여 기본적인 거북이 제어를 넘어 여러 대의 로봇을 동시에 제어하는 군집 로봇 시뮬레이션을 AI와 함께 개발해 보았다.
+
+단순히 거북이 한 마리를 키보드로 움직이는 것이 아니라 여러 로봇이 각각의 목표 좌표를 가지고 움직이며 하나의 형태를 만들어 내는 시스템을 제작했다.
+
+### 13.1. 프로젝트 개발 목표
+
+- 20대의 로봇 자동 생성
+- 다중 로봇의 위치 및 방향 정보 수집
+- 각 로봇의 독립적인 속도 제어
+- 원형, 별, 하트 형태의 편대 구성
+- 원형 궤도를 활용한 회전 이동
+- 일정 시간마다 편대 형태 자동 변경
+- 위치 피드백을 활용한 폐루프 제어
+
+### 13.2. 시스템 구성
+
+```mermaid
+flowchart TD
+    A["Swarm Controller"]
+    B["Formation Target Generator"]
+    C["Position Feedback"]
+    D["Velocity Controller"]
+
+    A --> B
+    C --> D
+    B --> D
+
+    D --> E["turtle1"]
+    D --> F["turtle2"]
+    D --> G["turtle3"]
+    D --> H["..."]
+    D --> I["turtle20"]
+
+    E --> C
+    F --> C
+    G --> C
+    H --> C
+    I --> C
+```
+
+### 13.3. 주요 개발 설정
+
+| 항목 | 설정값 |
+|---|---|
+| 로봇 수 | 20대 |
+| 시뮬레이터 중심 좌표 | 5.5, 5.5 |
+| 제어 주기 | 50ms |
+| 제어 빈도 | 20Hz |
+| 위치 데이터 유효 시간 | 0.5초 |
+| 편대 형태 | Circle, Star, Heart, Orbit |
+
+### 13.4. 핵심 코드 - 군집 로봇 설정
+
+```python
+N = 20
+CENTER = 5.5
+TAU = 2.0 * math.pi
+PERIOD = 0.05  # 20 Hz
+```
+
+20대의 로봇을 생성하고 0.05초마다 제어 루프가 실행되도록 구성했다.
+
+### 13.5. 핵심 코드 - 목표 좌표 생성
+
+```python
+def target(mode, i, elapsed=0.0):
+    a = TAU * i / N
+
+    if mode == 'STAR':
+        def vertex(j):
+            angle = TAU * j / 10
+            radius = 4.0 if j % 2 == 0 else 1.85
+            return radius * math.sin(angle), radius * math.cos(angle)
+
+        x, y = vertex(i // 2)
+
+        if i % 2:
+            nx, ny = vertex(i // 2 + 1)
+            x, y = (x + nx) / 2, (y + ny) / 2
+
+    elif mode == 'HEART':
+        x = 0.24 * 16 * math.sin(a) ** 3
+
+        y = 0.24 * (
+            13 * math.cos(a)
+            - 5 * math.cos(2*a)
+            - 2 * math.cos(3*a)
+            - math.cos(4*a)
+        ) + 0.5
+
+    else:
+        if mode == 'ORBIT':
+            a += 0.25 * elapsed
+
+        x, y = 3.8 * math.sin(a), 3.8 * math.cos(a)
+
+    return CENTER + x, CENTER + y
+```
+
+삼각함수를 활용하여 각 로봇이 이동해야 하는 목표 좌표를 계산했다.
+
+원형 편대는 각 로봇에 일정한 각도 간격을 부여하여 구성하며, 별과 하트 형태 역시 수학적 좌표 계산을 활용한다.
+
+### 13.6. 핵심 코드 - 편대 변경
+
+```python
+self.stages = [
+    ('CIRCLE', 5.0),
+    ('STAR', 9.0),
+    ('HEART', 9.0),
+    ('CIRCLE', 7.0),
+    ('ORBIT', TAU / 0.25)
+]
+```
+
+편대마다 유지 시간을 설정하고 시간이 지나면 다음 편대로 변경되도록 구성했다.
+
+### 13.7. 핵심 코드 - 로봇의 위치 오차 및 방향 계산
+
+```python
+dx, dy = tx - pose.x, ty - pose.y
+
+distance = math.hypot(dx, dy)
+
+if distance > 0.06:
+    error = wrap(math.atan2(dy, dx) - pose.theta)
+
+    msg.angular.z = max(-5.0, min(5.0, 5.0 * error))
+
+    msg.linear.x = (
+        min(2.5, 3.0 * distance)
+        * max(0.0, math.cos(error))
+    )
+```
+
+목표 위치와 현재 위치의 차이를 계산하고, 거리와 방향 오차를 이용하여 선속도와 각속도를 결정한다.
+
+### 목표까지의 거리
+
+```math
+d = \sqrt{(x_{target}-x)^2+(y_{target}-y)^2}
+```
+
+### 목표 방향
+
+```math
+\theta_{target} = \operatorname{atan2}(y_{target}-y,\ x_{target}-x)
+```
+
+이 과정에서 이전에 공부했던 삼각함수, 좌표계, 벡터, 각도 계산 등의 수학적 개념이 실제 로봇 제어에 활용된다는 것을 확인할 수 있었다.
+
+### 13.8. Publisher 및 Subscriber 구성
+
+```python
+self.pubs.append(
+    self.create_publisher(
+        Twist, f'/{name}/cmd_vel', 10
+    )
+)
+
+self.subs.append(
+    self.create_subscription(
+        Pose,
+        f'/{name}/pose',
+        lambda msg, idx=i: self.on_pose(idx, msg),
+        10
+    )
+)
+```
+
+각 로봇마다 별도의 위치 토픽과 속도 명령 토픽을 활용하여 독립적인 제어가 가능하도록 구성했다.
+
+### 13.9. 실행 방법
+
+```bash
+# 터미널 1
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=1
+
+ros2 run turtlesim turtlesim_node
+```
+
+```bash
+# 터미널 2
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=1
+
+python3 turtle_swarm.py
+```
+
+### 13.10. 프로젝트를 통해 배운 점
+
+- 여러 로봇을 각각의 토픽으로 독립적으로 제어하는 방법
+- 삼각함수를 활용한 목표 좌표 계산
+- 현재 위치와 목표 위치를 이용한 피드백 제어
+- ROS 2 Timer를 활용한 주기적인 제어
+- 다중 로봇 제어에서 중앙 제어기의 역할
+- 오래된 위치 데이터를 사용하지 않도록 하는 안전 처리
+
+현재 프로젝트는 중앙 제어 방식의 편대 제어 시스템이며, 향후 각 로봇이 독립적으로 판단하는 분산형 군집 로봇 시스템으로 발전시킬 수 있다.
+
+---
+
+## 14. 추가 프로젝트 02 - Leader-Follower 로봇 시스템
+
+> Project: Multi-Robot Leader-Follower Control
+
+군집 로봇 편대 제어에서 추가로 발전시켜 한 대의 리더 로봇을 조종하면 나머지 로봇들이 리더가 이동한 경로를 따라가는 시스템을 제작했다.
+
+### 14.1. 시스템 구성
+
+- Leader Robot: turtle1
+- Follower Robots: turtle2 ~ turtle6
+- 제어 빈도: 30Hz
+- 목표 추종 간격: 0.85 시뮬레이션 단위
+- 경로 기록 최소 이동 거리: 0.04 시뮬레이션 단위
+
+```mermaid
+flowchart TD
+    A["Keyboard Input"] --> B["Leader Robot"]
+    B --> C["Trajectory History"]
+    C --> D["Follower Controller"]
+    D --> E["Follower 1"]
+    D --> F["Follower 2"]
+    D --> G["Follower 3"]
+    D --> H["Follower 4"]
+    D --> I["Follower 5"]
+```
+
+### 14.2. 핵심 설정 코드
+
+```python
+FOLLOWERS = 5
+SPACING = 0.85
+
+START_X, START_Y = 6.5, 5.5
+
+RATE = 30.0
+SAMPLE_DISTANCE = 0.04
+
+MAX_LINEAR = 4.0
+MAX_ANGULAR = 6.0
+```
+
+### 14.3. 핵심 코드 - 리더 경로 기록
+
+```python
+def update(self, x, y):
+    s, px, py = self.points[-1]
+
+    d = math.hypot(x - px, y - py)
+
+    if d >= SAMPLE_DISTANCE:
+        self.points.append((s + d, x, y))
+
+        while (
+            len(self.points) > 2
+            and self.points[1][0] < s + d - self.keep
+        ):
+            self.points.popleft()
+```
+
+리더 로봇이 이동한 위치를 누적 이동 거리와 함께 저장한다.
+
+추종 로봇은 단순히 리더의 현재 위치를 목표로 하는 것이 아니라 리더가 지나온 경로에서 일정 거리만큼 뒤에 있는 지점을 목표로 이동한다.
+
+이를 통해 리더가 곡선으로 이동할 때도 추종 로봇들이 유사한 경로를 따라가도록 설계했다.
+
+### 14.4. 핵심 코드 - 추종 제어
+
+```python
+tx, ty = self.trail.behind(i * SPACING)
+
+dx, dy = tx - pose.x, ty - pose.y
+
+distance = math.hypot(dx, dy)
+
+if distance > 0.055:
+    error = wrap(
+        math.atan2(dy, dx) - pose.theta
+    )
+
+    cmd.angular.z = clamp(
+        5.0 * error,
+        -MAX_ANGULAR,
+        MAX_ANGULAR
+    )
+
+    cmd.linear.x = (
+        min(MAX_LINEAR, 4.0 * distance)
+        * max(0.0, math.cos(error))
+    )
+```
+
+리더의 경로와 추종 로봇의 현재 위치를 비교하여 목표 방향 및 이동 속도를 지속적으로 계산한다.
+
+### 14.5. 문제 발생 및 해결 과정
+
+프로그램을 실행하는 과정에서 ROS 2 Node 클래스의 기존 속성인 `clients`와 직접 선언한 변수의 이름이 충돌하는 문제가 발생했다.
+
+기존 코드:
+
+```python
+self.clients = []
+```
+
+수정 코드:
+
+```python
+self.service_clients = []
+```
+
+서비스 클라이언트를 저장하는 변수 이름을 변경하여 충돌을 해결하도록 수정했다.
+
+| 구분 | 내용 |
+|---|---|
+| 발생한 문제 | ROS 2 Node의 clients 속성과 사용자 변수 충돌 |
+| 원인 | 상위 클래스에서 사용하는 읽기 전용 속성에 값을 할당 |
+| 해결 방법 | 변수명을 service_clients로 변경 |
+| 수정 버전 | turtle_leader_follower_v1_0_1.py |
+
+수정본을 제작했으며 전체 실행 결과는 추가 검증이 필요하다.
+
+### 14.6. 실행 방법
+
+```bash
+# 터미널 1
+ros2 run turtlesim turtlesim_node
+```
+
+```bash
+# 터미널 2
+python3 turtle_leader_follower_v1_0_1.py
+```
+
+```bash
+# 터미널 3
+ros2 run turtlesim turtle_teleop_key
+```
+
+모든 터미널에서 동일한 ROS_DOMAIN_ID와 ROS 2 환경을 사용해야 한다.
+
+### 14.7. 실제 산업 적용 가능성
+
+- 자율주행 물류 로봇의 대열 이동
+- 여러 대의 이동 로봇을 활용한 운송
+- 군집 드론 제어
+- 다중 로봇 협업
+- 자율주행 차량의 군집 주행
+
+---
+
+## 15. 추가 프로젝트 03 - 스마트 물류창고 자동화 시스템
+
+> Project: Turtle Smart Warehouse V1.0
+
+군집 로봇 프로젝트를 제작한 후 여러 로봇을 실제 산업에서 어떻게 활용할 수 있을지 생각해 보았다.
+
+단순히 여러 로봇이 같은 형태를 만들거나 움직이는 것에서 벗어나 각각의 로봇이 독립적인 작업을 수행하며 물류를 운송하는 스마트 물류창고 시스템을 제작해 보았다.
+
+### 15.1. 프로젝트 개발 목표
+
+- 다중 물류 로봇 자동 제어
+- 가상의 물류창고 환경 구성
+- 물품 픽업 및 배송 작업 자동 생성
+- 로봇별 작업 자동 배정
+- 로봇 간 이동 경로 충돌 방지 로직
+- 이동 및 작업 상태 관리
+- 배송 완료 횟수 및 대기 작업 관리
+
+### 15.2. 물류창고 구성
+
+| 항목 | 설명 |
+|---|---|
+| AGV | 4대의 자동 이동 물류 로봇 |
+| Junction | 12개의 이동 지점 |
+| Pickup Station | 물품을 가져오는 장소 2개 |
+| Drop-off Station | 물품을 전달하는 장소 2개 |
+| Dispatcher | 로봇 작업 및 이동 권한 관리 |
+| Traffic Control | 이동 지점 중복 점유 방지 |
+| Dashboard Log | 배송 완료 및 이동 상태 확인 |
+
+AGV(Automated Guided Vehicle)는 정해진 경로나 안내 체계를 기반으로 물품을 운반하는 자동 유도 운반차를 의미한다.
+
+### 15.3. 전체 시스템 구성도
+
+```mermaid
+flowchart TD
+    A["Warehouse Orders"] --> B["Task Queue"]
+    B --> C["Fleet Dispatcher"]
+    C --> D["Traffic Control"]
+    D --> E["AGV 01"]
+    D --> F["AGV 02"]
+    D --> G["AGV 03"]
+    D --> H["AGV 04"]
+
+    E --> I["Robot Position Feedback"]
+    F --> I
+    G --> I
+    H --> I
+
+    I --> C
+    C --> J["Warehouse Dashboard"]
+```
+
+### 15.4. 핵심 코드 - 창고 이동 경로 구성
+
+```python
+RING = [
+    (2.0, 2.0),
+    (4.3, 2.0),
+    (6.7, 2.0),
+    (9.0, 2.0),
+    (9.0, 4.3),
+    (9.0, 6.7),
+    (9.0, 9.0),
+    (6.7, 9.0),
+    (4.3, 9.0),
+    (2.0, 9.0),
+    (2.0, 6.7),
+    (2.0, 4.3)
+]
+
+PICKUPS = (0, 6)
+DROPOFFS = (3, 9)
+STARTS = (1, 4, 7, 10)
+
+SPEED = 2.0
+DWELL = 1.0
+RATE = 30.0
+```
+
+물류창고의 이동 경로를 좌표로 정의하고 로봇마다 서로 다른 출발 위치를 부여했다.
+
+기본 버전에서는 모든 로봇이 동일한 방향의 순환 경로를 이용하도록 설계하여 정면 충돌 가능성을 줄였다.
+
+### 15.5. 핵심 코드 - AGV 상태 관리
+
+```python
+@dataclass
+class AGV:
+    name: str
+    at: int
+    dest: int = -1
+    job: tuple = ()
+    phase: str = 'IDLE'
+    ready_at: float = 0.0
+```
+
+각 로봇의 이름, 현재 위치, 다음 목적지, 배정된 작업, 작업 상태를 개별적으로 관리한다.
+
+### 15.6. 상태 머신(State Machine)
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> PICKUP: 작업 배정
+    PICKUP --> LOADING: 픽업 지점 도착
+    LOADING --> DROPOFF: 적재 완료
+    DROPOFF --> UNLOADING: 배송 지점 도착
+    UNLOADING --> IDLE: 배송 완료
+```
+
+| 상태 | 역할 |
+|---|---|
+| IDLE | 새로운 작업 대기 |
+| PICKUP | 물품 픽업 장소로 이동 |
+| LOADING | 물품 적재 |
+| DROPOFF | 배송 장소로 이동 |
+| UNLOADING | 물품 하역 |
+
+상태 머신을 사용하면 각 로봇이 현재 어떤 작업을 수행하고 있는지 명확하게 관리할 수 있다.
+
+### 15.7. 핵심 코드 - 자동 작업 생성 및 배정
+
+```python
+def fill(self):
+    while len(self.queue) < 8:
+        self.serial += 1
+
+        self.queue.append((
+            self.serial,
+            self.rng.choice(PICKUPS),
+            self.rng.choice(DROPOFFS)
+        ))
+```
+
+```python
+def assign(self, robot):
+    self.fill()
+
+    robot.job = self.queue.popleft()
+    robot.phase = 'PICKUP'
+
+    self.fill()
+```
+
+작업 대기열에 물품 픽업 및 배송 작업을 생성하고 대기 중인 로봇에 순서대로 배정한다.
+
+### 15.8. 핵심 코드 - 이동 지점 예약
+
+```python
+def reserve(self, robot):
+    if robot.dest != -1:
+        return True
+
+    nxt = (robot.at + 1) % len(RING)
+
+    if nxt in self.owner:
+        return False
+
+    self.owner[nxt] = robot.name
+    robot.dest = nxt
+
+    return True
+```
+
+여러 대의 로봇이 동일한 위치로 동시에 이동하면 충돌 위험이 발생한다.
+
+이를 방지하기 위해 로봇이 다음 이동 지점에 진입하기 전에 해당 지점의 이동 권한을 예약하는 방식으로 설계했다.
+
+다른 로봇이 해당 위치를 점유하거나 예약한 경우 새로운 로봇은 이동하지 않고 대기한다.
+
+```python
+def arrive(self, robot):
+    assert (
+        robot.dest != -1
+        and self.owner[robot.dest] == robot.name
+    )
+
+    del self.owner[robot.at]
+
+    robot.at, robot.dest = robot.dest, -1
+```
+
+목표 지점에 도착한 이후 이전 위치의 점유 권한을 해제한다.
+
+이는 실제 다중 로봇 시스템의 교통 제어(Traffic Management) 개념을 단순화하여 적용한 것이다.
+
+### 15.9. 핵심 코드 - 데이터 유효성 검사
+
+```python
+def fresh(self, names):
+    now = time.monotonic()
+
+    return all(
+        now - self._sim_received.get(n, -1e10) < 0.5
+        for n in names
+    )
+```
+
+로봇의 위치 정보가 최근 0.5초 이내에 전달되었는지 확인한다.
+
+```python
+if not self.fresh(names):
+    self.stop()
+    return
+```
+
+유효하지 않은 위치 데이터를 활용하여 로봇이 계속 이동하는 것을 방지하기 위해 정지 로직을 구성했다.
+
+오늘 학습한 주기, 지연, 데이터 유효성, 안전성 등의 개념을 시뮬레이션 코드에 적용한 부분이다.
+
+### 15.10. 실행 방법
+
+```bash
+# 터미널 1
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=1
+
+ros2 run turtlesim turtlesim_node
+```
+
+```bash
+# 터미널 2
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=1
+
+python3 turtle_warehouse.py
+```
+
+### 15.11. 현재 프로젝트의 한계
+
+- 실제 센서가 아닌 시뮬레이션 위치 데이터 활용
+- 고정된 순환 경로 기반 이동
+- 중앙 집중식 로봇 관리
+- 선반은 시각적으로 표현되며 실제 물리적 충돌 모델은 아님
+- 실제 물품 적재 및 운송 기능은 상태 전환으로 표현
+- 실물 로봇에서의 안전성 및 실시간성 검증 필요
+
+---
+
+## 16. 추가 프로젝트 04 - 스마트 물류창고 고도화
+
+> Project: Turtle Smart Warehouse PRO
+
+기본적인 물류창고 시뮬레이션을 제작한 이후, 실제 물류센터의 운영 시스템에 조금 더 가까운 형태로 발전시키기 위해 고도화된 프로젝트도 제작했다.
+
+단순한 로봇 운송을 넘어 여러 로봇의 작업 배정, 이동 경로, 배터리, 교차로, 주문, 운영 데이터를 통합적으로 관리하는 방향으로 구성했다.
+
+### 16.1. 고도화 프로젝트 기능
+
+| 기능 | 설명 |
+|---|---|
+| Fleet Management | 6대의 물류 로봇 통합 관리 |
+| Warehouse Map | 21개의 이동 지점 및 교차로 구성 |
+| A* Path Planning | 목적지까지의 이동 경로 탐색 |
+| Task Scheduling | 주문 우선순위, 거리, 배터리 기반 작업 배정 |
+| Traffic Management | 교차로 및 이동 지점 예약 |
+| Battery Management | 로봇 배터리 상태 관리 |
+| Auto Charging | 배터리 부족 시 자동 충전 |
+| Emergency Order | 긴급 주문 처리 |
+| Safety Stop | 문제가 발생했을 때 로봇 정지 |
+| Web Dashboard | 웹 기반 로봇 및 작업 상태 모니터링 |
+| Pause / Resume | 운영 일시 정지 및 재개 |
+| KPI | 물류 처리량 및 운영 지표 관리 |
+| CSV Export | 운영 기록 데이터 내보내기 |
+
+### 16.2. 프로젝트 파일 구성
+
+```text
+turtle_warehouse_pro/
+├── start.sh
+├── main.py
+├── core.py
+├── dashboard.html
+├── test_core.py
+└── README.md
+```
+
+| 파일 | 역할 |
+|---|---|
+| start.sh | 프로젝트 실행 스크립트 |
+| main.py | ROS 2 기반 시뮬레이션 실행 및 통신 |
+| core.py | 경로 탐색, 작업 배정, 물류 운영 로직 |
+| dashboard.html | 웹 기반 모니터링 화면 |
+| test_core.py | 주요 운영 로직의 테스트 코드 |
+| README.md | 프로젝트 설명 및 실행 방법 |
+
+### 16.3. A* 경로 탐색 알고리즘
+
+기존 물류창고 시스템은 정해진 순환 경로를 따라 이동하는 방식이었지만, 고도화 프로젝트에서는 목적지까지의 경로를 탐색하는 A* 알고리즘을 도입하는 방향으로 발전시켰다.
+
+```math
+f(n)=g(n)+h(n)
+```
+
+- g(n): 출발점에서 현재 지점까지 이동한 비용
+- h(n): 현재 지점에서 목표 지점까지의 예상 비용
+- f(n): 전체 예상 이동 비용
+
+A* 알고리즘은 이미 이동한 비용과 앞으로 이동해야 할 예상 비용을 함께 고려하여 경로를 탐색한다.
+
+### 16.4. 작업 배정 및 교통 제어 구조
+
+```mermaid
+flowchart TD
+    A["Warehouse Orders"] --> B["Priority Queue"]
+    B --> C["Fleet Scheduler"]
+
+    D["Robot Position"] --> C
+    E["Battery Status"] --> C
+
+    C --> F["Robot Assignment"]
+    F --> G["A* Path Planning"]
+    G --> H["Traffic Reservation"]
+    H --> I["Robot Control"]
+    I --> J["Delivery / Charging"]
+
+    J --> K["Web Dashboard"]
+    J --> C
+```
+
+로봇의 현재 위치, 배터리 상태, 주문의 우선순위 등을 고려하여 작업을 배정하고, 경로를 탐색한 뒤 이동 지점 예약을 통해 로봇 간 이동을 조정하는 구조이다.
+
+### 16.5. 스마트 물류창고 운영 흐름
+
+다음은 고도화 프로젝트의 전체 동작 구조를 이해하기 위해 정리한 의사코드이다.
+
+```python
+# Pseudocode: Warehouse Operation
+
+while warehouse_is_running:
+
+    update_robot_positions()
+    update_battery_status()
+
+    assign_pending_orders()
+
+    for robot in robots:
+
+        if robot.needs_charging:
+            assign_charging_station(robot)
+
+        path = plan_path(robot)
+
+        if reserve_next_position(robot, path):
+            move_robot(robot)
+        else:
+            stop_robot(robot)
+
+    update_warehouse_dashboard()
+    record_operation_metrics()
+```
+
+### 16.6. 기본 버전과 고도화 버전 비교
+
+| 구분 | Warehouse V1.0 | Warehouse PRO |
+|---|---|---|
+| 로봇 수 | 4대 | 6대 |
+| 이동 지점 | 12개 | 21개 |
+| 경로 | 고정 순환 경로 | A* 기반 경로 탐색 |
+| 작업 배정 | 대기열 순서 | 거리, 우선순위, 배터리 고려 |
+| 충돌 방지 | 다음 이동 지점 예약 | 교차로 및 이동 권한 관리 |
+| 배터리 관리 | 없음 | 배터리 및 자동 충전 |
+| 주문 관리 | 일반 작업 | 일반 및 긴급 주문 |
+| 모니터링 | 터미널 로그 | 웹 대시보드 |
+| 데이터 관리 | 기본 작업 통계 | KPI 및 CSV |
+
+현재 고도화 버전은 시뮬레이션 프로토타입이며, 실제 운영 환경에서의 성능과 안전성은 별도로 검증해야 한다.
+
+---
+
+## 17. 오늘 배운 내용과 프로젝트의 연결
+
+오늘 강의에서 학습한 개념이 추가 프로젝트에 어떻게 활용되는지 정리했다.
+
+| 학습 개념 | 프로젝트 적용 |
+|---|---|
+| 인지 | 로봇의 위치 및 방향 정보 수신 |
+| 판단 | 목표 좌표 계산, 작업 배정, 경로 탐색 |
+| 제어 | 선속도 및 각속도 계산 |
+| 폐루프 | 현재 위치와 목표 위치의 오차 보정 |
+| 멀티레이트 | 위치 데이터 수신과 제어 루프의 독립적인 실행 |
+| 주기 | 20Hz 및 30Hz 제어 루프 |
+| 지연 | 로봇 상태 및 명령 전달 시간 고려 |
+| 안전성 | 오래된 위치 정보 사용 방지 및 정지 처리 |
+| Node | 군집 로봇 및 물류 로봇 제어기 |
+| Topic | 각 로봇의 pose 및 cmd_vel |
+| Publisher | 로봇별 속도 명령 발행 |
+| Subscriber | 로봇별 위치 데이터 수신 |
+| Service | 로봇 생성, 초기화 및 시뮬레이션 설정 |
+| 상태 머신 | 물류 로봇의 작업 상태 관리 |
+| 삼각함수 | 편대 및 목표 방향 계산 |
+| 벡터 | 현재 위치와 목표 위치의 차이 계산 |
+| 경로 계획 | 고정 경로 및 A* 알고리즘 |
+| 자원 관리 | 다중 로봇의 작업 및 이동 지점 예약 |
+
+특히 오늘 배운 인지, 판단, 제어의 구조가 로봇 프로젝트에서 서로 연결되어 사용된다는 것을 이해할 수 있었다.
+
+## 18. 스마트 물류창고의 사업적 활용 가능성
+
+스마트 물류창고 시뮬레이션을 제작하면서 해당 기술을 단순한 학습 프로젝트에서 실제 사업으로 발전시킬 수 있지 않을까 하는 생각이 들었다.
+
+새로운 물류창고를 구축하려는 기업이나 기존 물류창고에 로봇을 도입하려는 기업은 어떤 로봇을 얼마나 도입해야 하는지, 로봇을 도입하면 물류 효율이 얼마나 개선되는지 등을 검토해야 한다.
+
+이러한 기업에 실제 물류창고를 기반으로 한 시뮬레이션을 제공하고 로봇 도입의 효과를 분석한 뒤, 실제 로봇 제조 및 공급 기업과 연결해 주는 서비스로 발전시킬 수 있을 것이라고 생각했다.
+
+### 예상 서비스 구조
+
+```mermaid
+flowchart TD
+    A["물류창고 운영 기업"]
+    A --> B["창고 환경 및 운영 데이터 분석"]
+    B --> C["물류창고 디지털 모델 구성"]
+    C --> D["다중 로봇 시뮬레이션"]
+    D --> E["로봇 수량 및 운영 방식 비교"]
+    E --> F["도입 효과 분석"]
+    F --> G["로봇 공급 기업 연결"]
+    G --> H["실제 로봇 도입"]
+```
+
+### 발전 가능한 사업 영역
+
+- 물류창고 자동화 시뮬레이션
+- 로봇 도입 전 타당성 분석
+- 물류 이동 경로 최적화
+- 적정 로봇 수량 분석
+- 다중 로봇 통합 관리
+- 디지털 트윈 기반 운영 관리
+- 로봇 수요 기업과 공급 기업 연결
+
+실제 사업으로 발전시키기 위해서는 물류센터의 운영 데이터를 확보하고, 시뮬레이션 결과가 실제 환경에서도 유효한지 검증하는 과정이 필요하다.
+
+아직은 초기 아이디어이지만, 앞으로 학습하게 될 로봇 제어, 자율주행, 센서, AI, 시뮬레이션 등의 기술을 하나의 서비스로 연결할 수 있는 방향이라고 생각한다.
+
+## 19. 오늘의 핵심 정리
+
+- 로봇 소프트웨어는 인지, 판단, 제어의 반복적인 구조로 이루어진다.
+- 폐루프 제어는 센서 피드백을 활용하여 오차를 보정한다.
+- 멀티레이트 시스템은 각 계층마다 서로 다른 실행 주기를 가진다.
+- 실시간성은 빠른 연산보다 정해진 시간 안에 작업을 완료하는 것이 중요하다.
+- ROS 2는 노드와 토픽을 통해 여러 로봇 프로그램을 연결할 수 있다.
+- 삼각함수와 좌표 계산을 활용하여 여러 로봇의 편대를 구성할 수 있다.
+- 다중 로봇 시스템에서는 작업 배정과 교통 제어가 중요하다.
+- 정상적인 동작뿐만 아니라 통신 장애와 데이터 유효성도 고려해야 한다.
+- 시뮬레이션은 실제 로봇 시스템을 설계하고 검증하기 위한 초기 단계로 활용할 수 있다.
+
+## 20. 오늘의 회고
+
+어제는 로봇 산업의 전망과 로봇 공학의 전체적인 기초 개념을 학습했다면, 오늘은 로봇을 실제로 움직이게 하는 소프트웨어의 구조와 제어 원리를 학습하는 시간이었다.
+
+오전에는 인지, 판단, 제어, 멀티레이트, 실시간성에 대한 이론을 공부했고, 오후에는 ROS 2의 turtlesim을 활용하여 노드와 토픽의 통신 구조를 학습했다.
+
+오늘 배운 내용을 기본적인 거북이 조종 실습으로만 끝내기보다는 조금 더 발전시켜 보고 싶었다.
+
+그래서 AI의 도움을 받아 20대의 로봇이 원형, 별, 하트 등의 형태를 만드는 군집 로봇 시스템과 리더 로봇을 따라가는 Leader-Follower 시스템을 제작해 보았다.
+
+또한 여러 대의 로봇이 각각 물류 운송 작업을 수행하는 스마트 물류창고 시스템을 제작하고, 경로 탐색, 작업 배정, 배터리 관리, 웹 대시보드 등의 기능을 포함한 고도화 프로젝트까지 구성해 보았다.
+
+아직 교육 과정의 둘째 날이기 때문에 작성된 코드의 모든 부분을 완벽하게 이해하고 독립적으로 구현할 수 있는 단계는 아니다.
+
+하지만 오늘 배운 기초 개념이 어떻게 여러 로봇을 제어하는 프로그램으로 확장될 수 있는지 경험해 볼 수 있었다는 점에서 의미 있는 시간이었다.
+
+특히 스마트 물류창고 프로젝트를 제작하면서 로봇 기술을 단순히 취업을 위한 기술로만 바라보는 것이 아니라 실제 산업의 문제를 해결하고 새로운 사업을 만들어 낼 수 있는 기술로 생각하게 되었다.
+
+앞으로는 AI를 활용하여 다양한 프로젝트를 제작하는 것에 그치지 않고, 작성된 코드의 동작 원리를 하나씩 분석하고 이해하며 직접 수정하고 검증할 수 있는 능력을 갖추고 싶다.
+
+오늘은 로봇을 움직이는 방법을 배우는 것에서 출발하여 여러 로봇이 함께 작업하는 시스템과 실제 산업에 적용할 수 있는 아이디어까지 생각해 볼 수 있었던 하루였다.
+
+## 21. 다음 학습 목표
+
+- Linux 터미널 명령어 이해 및 활용
+- 파일, 디렉터리, 권한 및 프로세스 관리
+- Python과 C++ 기초 역량 강화
+- ROS 2 Node 및 Topic 직접 구현
+- 비례 제어 및 PID 제어 학습
+- A* 경로 탐색 알고리즘의 동작 원리 이해
+- 다중 로봇 시스템의 충돌 방지 및 작업 배정 개선
+- 오늘 제작한 프로젝트의 전체 소스 코드 분석 및 실행 검증
+- 향후 TurtleBot3 실물 로봇과 시뮬레이션 연동
+
+---
+
+## Reference
+
+- KANT Physical AI Level 1 - Day 02 강의 자료 (2026.12.01)
+- 개인 학습 필기
+- Turtle Swarm Formation Control
+- Multi-Robot Leader-Follower Control
+- Turtle Smart Warehouse V1.0
+- Turtle Smart Warehouse PRO
+- AI-assisted Robotics Development
